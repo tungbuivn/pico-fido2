@@ -287,6 +287,7 @@ def read_efuse_info(port: str, baud: int = 460800) -> Dict[str, str]:
         "--chip", "esp32s2",
         "-p", port,
         "-b", str(baud),
+        "--before", "no_reset",
         "--do-not-confirm",
         "dump",
     ]
@@ -294,24 +295,33 @@ def read_efuse_info(port: str, baud: int = 460800) -> Dict[str, str]:
     out = res.stdout
 
     # Parse blocks from `espefuse dump` output.
-    # Format lines like:
+    # espefuse v4.x format:
+    #   MAC_SPI_8M_0    (BLOCK1          ) [1 ] dump: 03e5b47e 000084f7 ...
+    #   BLOCK_KEY2      (BLOCK6          ) [6 ] dump: c7ccc1b5 86162b93 ...
+    # Older format:
     #   BLOCK1   (BLOCK_MAC_SPI_8M_0): 03e5b47e 000084f7 ...
-    #   BLOCK6   (BLOCK_KEY2        ): xxxxxxxx xxxxxxxx ... (8 words)
     blocks: Dict[str, bytes] = {}
-    block_re = re.compile(r"^(BLOCK\d+)\s*\(([^)]+)\)\s*:\s*(.+)$")
+    block_re = re.compile(
+        r"^(\S+)\s*\(([^)]*)\)\s*(?:\[\s*(\d+)\s*\]\s*dump)?\s*:\s*(.+)$"
+    )
     for line in out.splitlines():
         m = block_re.match(line.strip())
         if not m:
             continue
-        bnum = m.group(1).strip()
-        bname = m.group(2).strip()
-        hex_words = re.findall(r"\b[0-9a-fA-F]{8}\b", m.group(3))
+        name1 = m.group(1).strip()
+        name2 = m.group(2).strip()
+        bidx = m.group(3)
+        hex_words = re.findall(r"\b[0-9a-fA-F]{8}\b", m.group(4))
         if hex_words:
             raw = b"".join(struct.pack("<I", int(w, 16)) for w in hex_words)
-            blocks[bnum] = raw
-            blocks[bname] = raw
+            if name1:
+                blocks[name1] = raw
+            if name2:
+                blocks[name2] = raw
+            if bidx is not None:
+                blocks[f"BLOCK{int(bidx)}"] = raw
 
-    blk1 = blocks.get("BLOCK1") or blocks.get("BLOCK_MAC_SPI_8M_0")
+    blk1 = blocks.get("BLOCK1") or blocks.get("MAC_SPI_8M_0") or blocks.get("BLOCK_MAC_SPI_8M_0")
     if not blk1 or len(blk1) < 8:
         raise RuntimeError(f"Could not parse BLOCK1 from espefuse dump:\n{out}")
 
@@ -338,14 +348,14 @@ def read_efuse_info(port: str, baud: int = 460800) -> Dict[str, str]:
     }
 
 
-def read_part0_flash(port: str, out_path: Path, baud: int = 460800) -> None:
+def read_part0_flash(port: str, out_path: Path, baud: int = 460800, reset_after: bool = True) -> None:
     cmd = [
         sys.executable, "-m", "esptool",
         "--chip", "esp32s2",
         "-p", port,
         "-b", str(baud),
-        "--before", "default_reset",
-        "--after", "no_reset",
+        "--before", "no_reset",
+        "--after", "hard_reset" if reset_after else "no_reset",
         "read_flash",
         hex(PART0_OFFSET),
         hex(PART0_SIZE),
@@ -354,21 +364,29 @@ def read_part0_flash(port: str, out_path: Path, baud: int = 460800) -> None:
     run_cmd(cmd, capture=False)
 
 
-def write_part0_flash(port: str, in_path: Path, baud: int = 460800, reset_after: bool = True) -> None:
+def write_part0_flash(
+    port: str,
+    in_path: Path,
+    baud: int = 460800,
+    reset_after: bool = True,
+    extra_images: Optional[List[Tuple[int, Path]]] = None,
+) -> None:
     cmd = [
         sys.executable, "-m", "esptool",
         "--chip", "esp32s2",
         "-p", port,
         "-b", str(baud),
-        "--before", "default_reset",
+        "--before", "no_reset",
         "--after", "hard_reset" if reset_after else "no_reset",
         "write_flash",
         "--flash_mode", "dio",
         "--flash_size", "4MB",
         "--flash_freq", "40m",
-        hex(PART0_OFFSET),
-        str(in_path),
     ]
+    if extra_images:
+        for offset, img_path in extra_images:
+            cmd.extend([hex(offset), str(img_path)])
+    cmd.extend([hex(PART0_OFFSET), str(in_path)])
     run_cmd(cmd, capture=False)
 
 
@@ -383,6 +401,7 @@ def burn_otp_key_to_efuse(port: str, otp_key_1: bytes, baud: int = 460800) -> No
             "--chip", "esp32s2",
             "-p", port,
             "-b", str(baud),
+            "--before", "no_reset",
             "--do-not-confirm",
             "burn_key",
             "BLOCK_KEY2",
@@ -579,19 +598,6 @@ def cmd_backup(args: argparse.Namespace) -> int:
 
     (backup_dir / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-    # Hard reset board back into pico-fido2
-    try:
-        run_cmd(
-            [
-                sys.executable, "-m", "esptool",
-                "--chip", "esp32s2", "-p", args.port, "-b", str(args.baud),
-                "--before", "no_reset", "--after", "hard_reset", "chip_id",
-            ],
-            capture=True,
-        )
-    except Exception:
-        pass
-
     print(f"\n==> BACKUP OK: {backup_dir}")
     return 0
 
@@ -677,12 +683,32 @@ def cmd_restore(args: argparse.Namespace) -> int:
             f"counter {stats['counter_old']} -> {stats['counter_new']}."
         )
 
-    print(f"==> [4/4] Flashing restored part0 (1 MiB @ 0x200000) to {args.port} ...")
+    extra_images: List[Tuple[int, Path]] = []
+    if args.firmware_dir:
+        fw_dir = Path(args.firmware_dir).resolve()
+        fw_files = [
+            (0x1000, fw_dir / "bootloader" / "bootloader.bin"),
+            (0x8000, fw_dir / "partition_table" / "partition-table.bin"),
+            (0x10000, fw_dir / "pico_fido2.bin"),
+        ]
+        for off, path in fw_files:
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing firmware file: {path}")
+            extra_images.append((off, path))
+
+    flash_desc = "firmware + restored part0" if extra_images else "restored part0 (1 MiB @ 0x200000)"
+    print(f"==> [4/4] Flashing {flash_desc} to {args.port} ...")
     with tempfile.NamedTemporaryFile(delete=False, suffix=".bin") as tf:
         tf.write(image_to_write)
         tmp_path = Path(tf.name)
     try:
-        write_part0_flash(args.port, tmp_path, args.baud, reset_after=not args.no_reset)
+        write_part0_flash(
+            args.port,
+            tmp_path,
+            args.baud,
+            reset_after=not args.no_reset,
+            extra_images=extra_images or None,
+        )
     finally:
         try:
             tmp_path.unlink()
@@ -718,6 +744,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--password", default=None, help="Password if key_bundle.enc.json is encrypted")
     pr.add_argument("--clone-otp-key", action="store_true", help="Burn backed-up otp_key_1 to blank BLOCK_KEY2 on a new ESP32-S2")
     pr.add_argument("--bump-counter", type=int, default=100, help="Advance global sign counter on restore (default: +100)")
+    pr.add_argument("--firmware-dir", default=None, help="Optional build/ dir to also flash bootloader, partition-table, and pico_fido2.bin in one pass")
     pr.add_argument("--no-reset", action="store_true", help="Do not hard-reset board after writing part0")
     pr.set_defaults(func=cmd_restore)
 

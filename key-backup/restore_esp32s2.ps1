@@ -73,28 +73,13 @@ if (-not $Port) {
 }
 Write-Host "==> Phat hien ESP32-S2 tai $Port" -ForegroundColor Green
 
-if ($WithFirmware) {
-    $bootBin = Join-Path $RepoRoot "build\bootloader\bootloader.bin"
-    $partBin = Join-Path $RepoRoot "build\partition_table\partition-table.bin"
-    $appBin  = Join-Path $RepoRoot "build\pico_fido2.bin"
-    foreach ($f in @($bootBin, $partBin, $appBin)) {
-        if (-not (Test-Path $f)) {
-            throw "Thieu file firmware: $f. Hay build truoc bang build_esp32.ps1 -Target esp32s2 -AutoAuth"
-        }
-    }
-    Write-Host "==> Dang nap firmware pico-fido2 (bootloader + partition-table + app)..." -ForegroundColor Cyan
-    & $py -m esptool --chip esp32s2 -p $Port -b $Baud `
-        --before default_reset --after no_reset write_flash `
-        --flash_mode dio --flash_size 4MB --flash_freq 40m `
-        0x1000 $bootBin 0x8000 $partBin 0x10000 $appBin
-    if ($LASTEXITCODE -ne 0) {
-        throw "Nap firmware that bai (exit code $LASTEXITCODE)."
-    }
-}
-
 $pyArgs = @($ToolPy, "restore", $BackupDir, "-p", $Port, "-b", $Baud, "--bump-counter", $BumpCounter)
 if ($Password)    { $pyArgs += @("--password", $Password) }
 if ($CloneOtpKey) { $pyArgs += @("--clone-otp-key") }
+if ($WithFirmware) {
+    $buildDir = Join-Path $RepoRoot "build"
+    $pyArgs += @("--firmware-dir", $buildDir)
+}
 
 & $py @pyArgs
 if ($LASTEXITCODE -ne 0) {
