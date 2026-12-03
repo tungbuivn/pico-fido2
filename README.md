@@ -8,12 +8,35 @@ This is a fork of the last community edition version of the pico-fido2 firmware,
 
 ## Supported platforms
 
-| | RP2040 | RP2350 | ESP32-S2 | ESP32-S3 |
-|---|---|---|---|---|
-| CPU | 2x Cortex-M0+ | 2x Cortex-M33 | 1x Xtensa | 2x Xtensa |
-| Core pinning | Yes  | Yes | No  | Yes |
-| RTOS | No (Pico SDK) | No (Pico SDK) | FreeRTOS | FreeRTOS |
-| MCU ID | `0` | `1` | `2` | `2` |
+| | RP2040 | RP2350 | ESP32-S2 | ESP32-S3 | ESP32-C6 |
+|---|---|---|---|---|---|
+| CPU | 2x Cortex-M0+ | 2x Cortex-M33 | 1x Xtensa | 2x Xtensa | 1x RISC-V |
+| Core pinning | Yes  | Yes | No  | Yes | No |
+| RTOS | No (Pico SDK) | No (Pico SDK) | FreeRTOS | FreeRTOS | FreeRTOS |
+| MCU ID | `0` | `1` | `2` | `2` | `2` |
+| USB device (HID/CCID) | Yes | Yes | Yes | Yes | **No** (see below) |
+
+### ESP32-C6 limitation
+
+The ESP32-C6 does **not** implement a USB-OTG peripheral. It only exposes the
+`USB Serial/JTAG` controller, which is a UART bridge and cannot act as a USB
+device. As a consequence the ESP32-C6 cannot run this firmware: FIDO2 (USB
+HID) and OpenPGP (USB CCID) both require a USB device controller.
+
+This is not a limitation of this project or of TinyUSB. It is a silicon
+capability:
+
+* `SOC_USB_OTG_SUPPORTED` is **not** defined for `esp32c6`
+  (`components/soc/esp32c6/include/soc/soc_caps.h`), while it is defined for
+  `esp32s3`.
+* No release of the `espressif/esp_tinyusb` component lists `esp32c6` as a
+  supported target, so the component manager cannot even resolve a dependency
+  for that chip.
+* Upstream tracking issue:
+  [espressif/esp-idf#11908 - TinyUSB support for ESP32-C6](https://github.com/espressif/esp-idf/issues/11908).
+
+Use an **ESP32-S3** (or ESP32-S2 / RP2350 / RP2040) if you need a working
+FIDO2 authenticator.
 
 ### Security
 
@@ -187,6 +210,57 @@ The binary file `pico_fido_esp32.bin` will be generated. To load this onto your 
 8. Press RST/Reset button on the board. A blinking LED will indicate that the device is ready to work.
 
 To configure your device you can use the [picoforge desktop application ](https://github.com/librekeys/picoforge).
+
+
+## Building on Windows (helper scripts)
+
+This checkout ships two helper scripts that set up the whole toolchain
+environment for you.
+
+### Raspberry Pi RP2040 / RP2350
+
+```powershell
+# build (default board: pico)
+.\build_rp2040.ps1
+
+# build for another board, e.g. pico2 / rp2350
+.\build_rp2040.ps1 -Board pico2
+
+# clean rebuild
+.\build_rp2040.ps1 -Clean
+
+# flash over USB (hold BOOTSEL while plugging the board in)
+.\build_rp2040.ps1 -Flash
+```
+
+Output: `build_rp2040\pico_fido2.uf2` (copy it to the `RPI-RP2` drive).
+
+The script expects:
+
+* Pico SDK at `D:\pico-fido2\pico-sdk`
+* ARM toolchain at `D:\arm-toolchain\arm-gnu-toolchain-13.2.Rel1-mingw-w64-i686-arm-none-eabi\bin`
+* ESP-IDF at `D:\esp-idf` (exported so `idf.py` / `esptool` are available)
+
+### ESP32-S2 / ESP32-S3
+
+```powershell
+# build for ESP32-S3 (default)
+.\build_esp32.ps1 -Target esp32s3
+
+# build for ESP32-S2
+.\build_esp32.ps1 -Target esp32s2
+
+# clean rebuild
+.\build_esp32.ps1 -Target esp32s3 -Clean
+```
+
+The script runs `D:\esp-idf\export.ps1` first, which sets `IDF_PATH`,
+`IDF_PYTHON_ENV_PATH`, `ESP_ROM_ELF_DIR` and puts the Espressif toolchains,
+CMake and Ninja on `PATH`. Output: `build\pico_fido2.bin` plus
+`build\bootloader\bootloader.bin`.
+
+Note: `esp32c6` is **not** a valid target for this firmware - the ESP32-C6 has
+no USB-OTG peripheral. See [ESP32-C6 limitation](#esp32-c6-limitation).
 
 
 ## Drivers

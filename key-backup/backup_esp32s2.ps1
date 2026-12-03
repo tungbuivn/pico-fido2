@@ -1,0 +1,73 @@
+param(
+    [string]$Port = "",
+    [int]$Baud = 460800,
+    [string]$Label = "",
+    [switch]$Encrypt,
+    [string]$Password = "",
+    [string]$IdfDir = "D:\esp-idf",
+    [int]$TimeoutSeconds = 120
+)
+
+$ErrorActionPreference = "Stop"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ToolPy = Join-Path $ScriptDir "fido_key_tool.py"
+$BackupsDir = Join-Path $ScriptDir "backups"
+
+if (-not (Test-Path $BackupsDir)) {
+    New-Item -ItemType Directory -Path $BackupsDir -Force | Out-Null
+}
+
+function Resolve-EspPython {
+    $candidates = @(
+        (Join-Path $env:USERPROFILE ".espressif\python_env\idf5.5_py3.12_env\Scripts\python.exe")
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path $c) { return $c }
+    }
+    $exportPs1 = Join-Path $IdfDir "export.ps1"
+    if (Test-Path $exportPs1) {
+        . $exportPs1 | Out-Null
+        return (Get-Command python -ErrorAction Stop).Source
+    }
+    throw "Khong tim thay Python cua ESP-IDF. Hay kiem tra $IdfDir."
+}
+
+function Wait-Esp32S2Port([int]$TimeoutSec) {
+    Write-Host "==> Dang cho ESP32-S2 o che do nap (VID_303A)..." -ForegroundColor Cyan
+    Write-Host "    Neu board dang chay binh thuong: giu nut BOOT -> bam RST -> tha BOOT (khong can rut USB)." -ForegroundColor Yellow
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $dev = Get-PnpDevice -Class Ports -Status OK -ErrorAction SilentlyContinue |
+               Where-Object { $_.InstanceId -match 'VID_303A' } |
+               Select-Object -First 1
+        if ($dev -and $dev.FriendlyName -match '\((COM\d+)\)') {
+            return $Matches[1]
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    throw "Het thoi gian cho ($TimeoutSec s) nhung khong thay cong COM cua ESP32-S2 (VID_303A)."
+}
+
+$py = Resolve-EspPython
+if (-not $Port) {
+    $Port = Wait-Esp32S2Port -TimeoutSec $TimeoutSeconds
+}
+Write-Host "==> Phat hien ESP32-S2 tai $Port" -ForegroundColor Green
+
+$pyArgs = @($ToolPy, "backup", "-p", $Port, "-b", $Baud, "-o", $BackupsDir)
+if ($Label)    { $pyArgs += @("--label", $Label) }
+if ($Encrypt)  { $pyArgs += @("--encrypt") }
+if ($Password) { $pyArgs += @("--password", $Password) }
+
+& $py @pyArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "Backup that bai (exit code $LASTEXITCODE)."
+}
+
+Start-Sleep -Seconds 2
+Write-Host ""
+Write-Host "==> Thiet bi USB FIDO2 sau khi khoi dong lai:" -ForegroundColor Cyan
+Get-PnpDevice -Status OK -ErrorAction SilentlyContinue |
+    Where-Object { $_.InstanceId -match 'VID_1D50' } |
+    Select-Object Status, Class, FriendlyName |
+    Format-Table -AutoSize

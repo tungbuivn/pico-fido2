@@ -1,0 +1,3 @@
+# Never commit FIDO2 master keys or flash dumps to git!
+*
+!.gitignore

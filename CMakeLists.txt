@@ -24,9 +24,21 @@ if(ESP_PLATFORM)
     set(DEBUG_APDU 1)
     set(EXTRA_COMPONENT_DIRS
         src/fido2
-        pico-keys-sdk/src
-        pico-keys-sdk/config/esp32/components
+        pico-keys-sdk/config/esp32c6/components
     )
+    
+    # Detect ESP32 variant BEFORE including project.cmake
+    if(IDF_TARGET STREQUAL "esp32c6")
+        message(STATUS "Building for ESP32-C6 (RISC-V)")
+        set(TUSB_MCU_OPT OPT_MCU_ESP32C6)
+    elseif(IDF_TARGET STREQUAL "esp32s3")
+        message(STATUS "Building for ESP32-S3 (Xtensa)")
+        set(TUSB_MCU_OPT OPT_MCU_ESP32S3)
+    elseif(IDF_TARGET STREQUAL "esp32s2")
+        message(STATUS "Building for ESP32-S2 (Xtensa)")
+        set(TUSB_MCU_OPT OPT_MCU_ESP32S2)
+    endif()
+    
     include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 else()
 
@@ -68,6 +80,15 @@ if(ENABLE_OTP_APP)
 else()
     add_definitions(-DENABLE_OTP_APP=0)
     message(STATUS "OTP Application: \t\t disabled")
+endif()
+
+option(AUTO_AUTH "Accept every authentication automatically (no button, no PIN)" OFF)
+if(AUTO_AUTH)
+    add_definitions(-DAUTO_AUTH=1)
+    message(STATUS "Auto auth: \t\t enabled (no button, no PIN)")
+else()
+    add_definitions(-DAUTO_AUTH=0)
+    message(STATUS "Auto auth: \t\t disabled")
 endif()
 
 if(ENABLE_OTP_APP OR ENABLE_OATH_APP)
@@ -146,6 +167,7 @@ set(INCLUDES ${INCLUDES}
     ${CMAKE_CURRENT_LIST_DIR}/pico-fido/src
     ${CMAKE_CURRENT_LIST_DIR}/pico-openpgp/src/openpgp
     ${CMAKE_CURRENT_LIST_DIR}/pico-openpgp/src
+    ${CMAKE_CURRENT_LIST_DIR}/pico-keys-sdk/config
 )
 if(NOT ESP_PLATFORM)
     target_sources(pico_fido2 PUBLIC ${SOURCES})
@@ -186,7 +208,11 @@ if(NOT ESP_PLATFORM)
         endif()
         target_link_libraries(pico_fido2 PRIVATE pthread m)
     else()
+        # For Pico platforms (RP2040, RP235x)
         target_link_libraries(pico_fido2 PRIVATE pico_keys_sdk pico_stdlib pico_multicore hardware_flash hardware_sync hardware_adc pico_unique_id pico_aon_timer tinyusb_device tinyusb_board)
         pico_add_extra_outputs(${CMAKE_PROJECT_NAME})
     endif()
 endif()
+
+# ESP32 specific configurations - ESP-IDF handles this automatically
+# Just keep the structure compatible

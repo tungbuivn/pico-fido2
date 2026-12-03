@@ -1,6 +1,7 @@
 # Build directories
 build/
 build_release/
+build_rp2040/
 
 # CMake
 CMakeCache.txt
@@ -22,6 +23,7 @@ pico-sdk/
 picotool/
 pioasm/
 pioasm-install/
+tinyusb/
 
 # Release binaries
 release/
