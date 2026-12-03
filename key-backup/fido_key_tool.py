@@ -264,76 +264,64 @@ def migrate_part0_for_target(
 
 
 # ---------------------------------------------------------------------------
-# esptool / espefuse wrappers
+# Single-session esptool / espefuse helpers (never closes/reopens COM port!)
 # ---------------------------------------------------------------------------
 
-def run_cmd(cmd: List[str], capture: bool = True) -> subprocess.CompletedProcess:
-    res = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.PIPE if capture else None,
-        text=True,
-    )
-    if res.returncode != 0:
-        err = (res.stderr or "") + "\n" + (res.stdout or "")
-        raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(cmd)}\n{err.strip()}")
-    return res
+def open_esp32s2_session(port: str):
+    """Connect ONCE to ESP32-S2 ROM bootloader at 115200 baud."""
+    import esptool.cmds
+
+    last_err = None
+    for mode in ("no_reset", "default_reset"):
+        try:
+            esp = esptool.cmds.detect_chip(
+                port=port,
+                baud=115200,
+                connect_mode=mode,
+                connect_attempts=4,
+            )
+            if esp.CHIP_NAME != "ESP32-S2":
+                esp._port.close()
+                raise RuntimeError(f"Expected ESP32-S2, detected {esp.CHIP_NAME}")
+            return esp
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"Could not connect to ESP32-S2 on {port}: {last_err}")
 
 
-def read_efuse_info(port: str, baud: int = 460800) -> Dict[str, str]:
-    """Read ESP32-S2 BLOCK1 (pico_serial) and BLOCK_KEY2 (otp_key_1) via espefuse."""
-    cmd = [
-        sys.executable, "-m", "espefuse",
-        "--chip", "esp32s2",
-        "-p", port,
-        "-b", str(baud),
-        "--before", "no_reset",
-        "--do-not-confirm",
-        "dump",
-    ]
-    res = run_cmd(cmd, capture=True)
-    out = res.stdout
+def read_efuse_info_from_esp(esp) -> Dict[str, object]:
+    """Read ESP32-S2 BLOCK1 (pico_serial) and BLOCK_KEY2 (otp_key_1) on an open ROM handle."""
+    import espefuse
 
-    # Parse blocks from `espefuse dump` output.
-    # espefuse v4.x format:
-    #   MAC_SPI_8M_0    (BLOCK1          ) [1 ] dump: 03e5b47e 000084f7 ...
-    #   BLOCK_KEY2      (BLOCK6          ) [6 ] dump: c7ccc1b5 86162b93 ...
-    # Older format:
-    #   BLOCK1   (BLOCK_MAC_SPI_8M_0): 03e5b47e 000084f7 ...
+    efuses, _ops = espefuse.get_efuses(esp, do_not_confirm=True)
     blocks: Dict[str, bytes] = {}
-    block_re = re.compile(
-        r"^(\S+)\s*\(([^)]*)\)\s*(?:\[\s*(\d+)\s*\]\s*dump)?\s*:\s*(.+)$"
-    )
-    for line in out.splitlines():
-        m = block_re.match(line.strip())
-        if not m:
-            continue
-        name1 = m.group(1).strip()
-        name2 = m.group(2).strip()
-        bidx = m.group(3)
-        hex_words = re.findall(r"\b[0-9a-fA-F]{8}\b", m.group(4))
-        if hex_words:
-            raw = b"".join(struct.pack("<I", int(w, 16)) for w in hex_words)
-            if name1:
-                blocks[name1] = raw
-            if name2:
-                blocks[name2] = raw
-            if bidx is not None:
-                blocks[f"BLOCK{int(bidx)}"] = raw
+    dump_lines: List[str] = []
 
-    blk1 = blocks.get("BLOCK1") or blocks.get("MAC_SPI_8M_0") or blocks.get("BLOCK_MAC_SPI_8M_0")
+    for block in efuses.blocks:
+        bs = block.get_bitstring()
+        bs.pos = 0
+        words = bs.readlist(f"{bs.len // 32}*uint:32")[::-1]
+        raw = b"".join(struct.pack("<I", w) for w in words)
+        alias_str = " ".join(block.alias)
+        dump_lines.append(
+            f"{block.name:<15} ({alias_str:<16}) [{block.id:<2}] dump: "
+            + " ".join(f"{w:08x}" for w in words)
+        )
+        blocks[block.name] = raw
+        blocks[f"BLOCK{block.id}"] = raw
+        for a in block.alias:
+            blocks[a] = raw
+
+    blk1 = blocks.get("BLOCK1") or blocks.get("MAC_SPI_8M_0")
     if not blk1 or len(blk1) < 8:
-        raise RuntimeError(f"Could not parse BLOCK1 from espefuse dump:\n{out}")
-
-    # pico_get_unique_board_id() in main.c reads EFUSE_BLK1 bits 0..31 and 32..63
+        raise RuntimeError("Could not read BLOCK1 from ESP32-S2 eFuse")
     pico_serial = blk1[:8]
 
     blk_key2 = blocks.get("BLOCK_KEY2") or blocks.get("BLOCK6")
     if not blk_key2 or len(blk_key2) < 32:
-        raise RuntimeError(f"Could not parse BLOCK_KEY2 (BLOCK6) from espefuse dump:\n{out}")
+        raise RuntimeError("Could not read BLOCK_KEY2 (BLOCK6) from ESP32-S2 eFuse")
     otp_key_1 = blk_key2[:32]
 
-    # MAC address is first 6 bytes of BLOCK1 in big-endian display order
     mac_bytes = blk1[:6][::-1]
     mac_str = ":".join(f"{b:02x}" for b in mac_bytes)
 
@@ -344,76 +332,100 @@ def read_efuse_info(port: str, baud: int = 460800) -> Dict[str, str]:
         "pico_serial_usb": pico_serial.hex().upper(),
         "otp_key_1_hex": otp_key_1.hex(),
         "otp_key_1_blank": otp_key_1 == b"\x00" * 32,
-        "raw_dump": out,
+        "raw_dump": "\n".join(dump_lines) + "\n",
     }
 
 
-def read_part0_flash(port: str, out_path: Path, baud: int = 460800, reset_after: bool = True) -> None:
-    cmd = [
-        sys.executable, "-m", "esptool",
-        "--chip", "esp32s2",
-        "-p", port,
-        "-b", str(baud),
-        "--before", "no_reset",
-        "--after", "hard_reset" if reset_after else "no_reset",
-        "read_flash",
-        hex(PART0_OFFSET),
-        hex(PART0_SIZE),
-        str(out_path),
-    ]
-    run_cmd(cmd, capture=False)
+def burn_otp_key_on_esp(esp, otp_key_1: bytes) -> None:
+    """Burn 32-byte otp_key_1 into BLOCK_KEY2 (USER purpose) on an open ROM handle."""
+    import espefuse
 
-
-def write_part0_flash(
-    port: str,
-    in_path: Path,
-    baud: int = 460800,
-    reset_after: bool = True,
-    extra_images: Optional[List[Tuple[int, Path]]] = None,
-) -> None:
-    cmd = [
-        sys.executable, "-m", "esptool",
-        "--chip", "esp32s2",
-        "-p", port,
-        "-b", str(baud),
-        "--before", "no_reset",
-        "--after", "hard_reset" if reset_after else "no_reset",
-        "write_flash",
-        "--flash_mode", "dio",
-        "--flash_size", "4MB",
-        "--flash_freq", "40m",
-    ]
-    if extra_images:
-        for offset, img_path in extra_images:
-            cmd.extend([hex(offset), str(img_path)])
-    cmd.extend([hex(PART0_OFFSET), str(in_path)])
-    run_cmd(cmd, capture=False)
-
-
-def burn_otp_key_to_efuse(port: str, otp_key_1: bytes, baud: int = 460800) -> None:
-    """Burn 32-byte otp_key_1 into BLOCK_KEY2 (USER purpose) on a blank replacement ESP32-S2."""
+    efuses, ops = espefuse.get_efuses(esp, do_not_confirm=True)
     with tempfile.NamedTemporaryFile(delete=False, suffix=".bin") as tf:
         tf.write(otp_key_1)
         key_file = tf.name
     try:
-        cmd = [
-            sys.executable, "-m", "espefuse",
-            "--chip", "esp32s2",
-            "-p", port,
-            "-b", str(baud),
-            "--before", "no_reset",
-            "--do-not-confirm",
-            "burn_key",
-            "BLOCK_KEY2",
-            key_file,
-            "USER",
-        ]
-        run_cmd(cmd, capture=False)
+        burn_args = argparse.Namespace(
+            block=["BLOCK_KEY2"],
+            keyfile=[open(key_file, "rb")],
+            keypurpose=["USER"],
+            no_write_protect=False,
+            no_read_protect=True,
+            show_sensitive_info=False,
+            force_write_always=False,
+        )
+        try:
+            ops.burn_key(esp, efuses, burn_args)
+        finally:
+            for f in burn_args.keyfile:
+                f.close()
     finally:
         try:
             os.remove(key_file)
         except OSError:
             pass
+
+
+def upgrade_to_stub(esp, baud: int = 460800):
+    import esptool
+
+    stub = esp.run_stub()
+    if baud and baud != 115200:
+        stub.change_baud(baud)
+    stub.flash_set_parameters(esptool.flash_size_bytes("4MB"))
+    return stub
+
+
+def read_part0_on_stub(stub) -> bytes:
+    last_pct = [-1]
+
+    def _progress(read_bytes: int, total_bytes: int) -> None:
+        pct = int(read_bytes * 100 / total_bytes)
+        if pct >= last_pct[0] + 10 or pct == 100:
+            last_pct[0] = pct
+            print(f"    Reading part0: {pct}% ({read_bytes}/{total_bytes} bytes)", flush=True)
+
+    return stub.read_flash(PART0_OFFSET, PART0_SIZE, progress_fn=_progress)
+
+
+def write_flash_on_stub(
+    stub,
+    part0_bytes: bytes,
+    extra_images: Optional[List[Tuple[int, Path]]] = None,
+) -> None:
+    import io
+    import esptool.cmds
+
+    opened_files = []
+    addr_filename = []
+    try:
+        if extra_images:
+            for off, path in extra_images:
+                fh = open(path, "rb")
+                opened_files.append(fh)
+                addr_filename.append((off, fh))
+        part0_io = io.BytesIO(part0_bytes)
+        part0_io.name = "part0.bin"
+        addr_filename.append((PART0_OFFSET, part0_io))
+
+        write_args = argparse.Namespace(
+            addr_filename=addr_filename,
+            compress=True,
+            no_compress=False,
+            no_stub=False,
+            force=False,
+            encrypt=False,
+            encrypt_files=None,
+            erase_all=False,
+            flash_mode="dio",
+            flash_size="4MB",
+            flash_freq="40m",
+            ignore_flash_encryption_efuse_setting=False,
+        )
+        esptool.cmds.write_flash(stub, write_args)
+    finally:
+        for fh in opened_files:
+            fh.close()
 
 
 # ---------------------------------------------------------------------------
@@ -491,26 +503,39 @@ def load_backup_bundle(backup_dir: Path, password: Optional[str]) -> Tuple[dict,
 # ---------------------------------------------------------------------------
 
 def cmd_backup(args: argparse.Namespace) -> int:
-    print(f"==> [1/4] Reading ESP32-S2 eFuse identity from {args.port} ...")
-    efuse = read_efuse_info(args.port, args.baud)
-    pico_serial = bytes.fromhex(efuse["pico_serial_hex"])
-    otp_key_1 = bytes.fromhex(efuse["otp_key_1_hex"])
-    print(f"    Chip MAC        : {efuse['mac']}")
-    print(f"    USB Serial      : {efuse['pico_serial_usb']}")
-    print(f"    BLOCK_KEY2 blank: {efuse['otp_key_1_blank']}")
+    print(f"==> [1/4] Connecting & reading ESP32-S2 eFuse identity from {args.port} ...")
+    esp = open_esp32s2_session(args.port)
+    stub = None
+    try:
+        efuse = read_efuse_info_from_esp(esp)
+        pico_serial = bytes.fromhex(efuse["pico_serial_hex"])
+        otp_key_1 = bytes.fromhex(efuse["otp_key_1_hex"])
+        print(f"    Chip MAC        : {efuse['mac']}")
+        print(f"    USB Serial      : {efuse['pico_serial_usb']}")
+        print(f"    BLOCK_KEY2 blank: {efuse['otp_key_1_blank']}")
 
-    mac_tag = efuse["mac"].replace(":", "")
-    ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    label = f"_{args.label}" if args.label else ""
-    out_root = Path(args.out_dir).resolve()
-    backup_dir = out_root / f"esp32s2_{mac_tag}_{ts}{label}"
-    backup_dir.mkdir(parents=True, exist_ok=True)
+        mac_tag = efuse["mac"].replace(":", "")
+        ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        label = f"_{args.label}" if args.label else ""
+        out_root = Path(args.out_dir).resolve()
+        backup_dir = out_root / f"esp32s2_{mac_tag}_{ts}{label}"
+        backup_dir.mkdir(parents=True, exist_ok=True)
 
-    part0_path = backup_dir / "part0.bin"
-    print(f"==> [2/4] Dumping flash partition part0 (1 MiB @ 0x200000) to {part0_path} ...")
-    read_part0_flash(args.port, part0_path, args.baud)
-    part0 = part0_path.read_bytes()
-    part0_sha256 = hashlib.sha256(part0).hexdigest()
+        part0_path = backup_dir / "part0.bin"
+        print(f"==> [2/4] Dumping flash partition part0 (1 MiB @ 0x200000) to {part0_path} ...")
+        stub = upgrade_to_stub(esp, args.baud)
+        part0 = read_part0_on_stub(stub)
+        part0_path.write_bytes(part0)
+        part0_sha256 = hashlib.sha256(part0).hexdigest()
+        try:
+            stub.hard_reset()
+        except Exception:
+            pass
+    finally:
+        try:
+            (stub or esp)._port.close()
+        except Exception:
+            pass
 
     print("==> [3/4] Parsing part0.bin & cryptographically verifying master keydev ...")
     entries = parse_part0(part0)
@@ -635,84 +660,83 @@ def cmd_restore(args: argparse.Namespace) -> int:
     print(f"    Source MAC : {bundle['mac']} (USB {bundle['pico_serial_usb']})")
     print(f"    Passkeys   : {bundle['resident_credential_count']} resident credential(s), counter={bundle['counter']}")
 
-    print(f"==> [2/4] Reading target ESP32-S2 eFuse identity on {args.port} ...")
-    target = read_efuse_info(args.port, args.baud)
-    dst_serial = bytes.fromhex(target["pico_serial_hex"])
-    dst_otp_key_1 = bytes.fromhex(target["otp_key_1_hex"])
-    print(f"    Target MAC : {target['mac']} (USB {target['pico_serial_usb']})")
-    print(f"    BLOCK_KEY2 : {'BLANK (brand-new chip)' if target['otp_key_1_blank'] else 'SET'}")
-
-    same_board = (dst_serial == src_serial) and (dst_otp_key_1 == src_otp_key_1)
-
-    if same_board and args.bump_counter == 0:
-        print("==> [3/4] Same ESP32-S2 detected -> performing exact bit-for-bit part0 restore.")
-        image_to_write = orig_part0
-    else:
-        if same_board:
-            print(f"==> [3/4] Same ESP32-S2 detected -> bumping counter by +{args.bump_counter}.")
-        else:
-            print("==> [3/4] DIFFERENT / REPLACEMENT ESP32-S2 detected -> migrating keydev & credentials!")
-            if target["otp_key_1_blank"]:
-                if args.clone_otp_key and not bundle.get("otp_key_1_blank", False):
-                    print("    Burning backed-up otp_key_1 into target BLOCK_KEY2 (one-time eFuse)...")
-                    burn_otp_key_to_efuse(args.port, src_otp_key_1, args.baud)
-                    dst_otp_key_1 = src_otp_key_1
-                else:
-                    raise RuntimeError(
-                        "Target ESP32-S2 has a BLANK BLOCK_KEY2 (never booted pico-fido2 yet).\n"
-                        "Choose one of:\n"
-                        "  (A) Recommended for 100% clone: re-run with --clone-otp-key (-CloneOtpKey) to burn the backed-up OTP key into BLOCK_KEY2.\n"
-                        "  (B) Flash & boot pico-fido2 once on the new ESP32-S2 so it generates its own BLOCK_KEY2, then re-run restore."
-                    )
-
-        image_to_write, stats = migrate_part0_for_target(
-            part0=orig_part0,
-            keydev=keydev,
-            target_serial=dst_serial,
-            target_otp_key_1=dst_otp_key_1,
-            bump_counter=args.bump_counter,
-        )
-        # Double-check our patched image decrypts back to the exact same keydev!
-        patched_entries = parse_part0(image_to_write)
-        check_kd = decrypt_keydev_f1(patched_entries[EF_KEY_DEV].payload, dst_serial, dst_otp_key_1)
-        if check_kd != keydev:
-            raise RuntimeError("Internal self-check failed: patched ef_keydev did not decrypt back to keydev!")
-        print(
-            f"    Self-check OK: ef_keydev re-encrypted for {target['mac']}, "
-            f"{stats['creds_updated']} resident credential silent tag(s) updated, "
-            f"counter {stats['counter_old']} -> {stats['counter_new']}."
-        )
-
-    extra_images: List[Tuple[int, Path]] = []
-    if args.firmware_dir:
-        fw_dir = Path(args.firmware_dir).resolve()
-        fw_files = [
-            (0x1000, fw_dir / "bootloader" / "bootloader.bin"),
-            (0x8000, fw_dir / "partition_table" / "partition-table.bin"),
-            (0x10000, fw_dir / "pico_fido2.bin"),
-        ]
-        for off, path in fw_files:
-            if not path.is_file():
-                raise FileNotFoundError(f"Missing firmware file: {path}")
-            extra_images.append((off, path))
-
-    flash_desc = "firmware + restored part0" if extra_images else "restored part0 (1 MiB @ 0x200000)"
-    print(f"==> [4/4] Flashing {flash_desc} to {args.port} ...")
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".bin") as tf:
-        tf.write(image_to_write)
-        tmp_path = Path(tf.name)
+    print(f"==> [2/4] Connecting & reading target ESP32-S2 eFuse identity on {args.port} ...")
+    esp = open_esp32s2_session(args.port)
+    stub = None
     try:
-        write_part0_flash(
-            args.port,
-            tmp_path,
-            args.baud,
-            reset_after=not args.no_reset,
-            extra_images=extra_images or None,
-        )
+        target = read_efuse_info_from_esp(esp)
+        dst_serial = bytes.fromhex(target["pico_serial_hex"])
+        dst_otp_key_1 = bytes.fromhex(target["otp_key_1_hex"])
+        print(f"    Target MAC : {target['mac']} (USB {target['pico_serial_usb']})")
+        print(f"    BLOCK_KEY2 : {'BLANK (brand-new chip)' if target['otp_key_1_blank'] else 'SET'}")
+
+        same_board = (dst_serial == src_serial) and (dst_otp_key_1 == src_otp_key_1)
+
+        if same_board and args.bump_counter == 0:
+            print("==> [3/4] Same ESP32-S2 detected -> performing exact bit-for-bit part0 restore.")
+            image_to_write = orig_part0
+        else:
+            if same_board:
+                print(f"==> [3/4] Same ESP32-S2 detected -> bumping counter by +{args.bump_counter}.")
+            else:
+                print("==> [3/4] DIFFERENT / REPLACEMENT ESP32-S2 detected -> migrating keydev & credentials!")
+                if target["otp_key_1_blank"]:
+                    if args.clone_otp_key and not bundle.get("otp_key_1_blank", False):
+                        print("    Burning backed-up otp_key_1 into target BLOCK_KEY2 (one-time eFuse)...")
+                        burn_otp_key_on_esp(esp, src_otp_key_1)
+                        dst_otp_key_1 = src_otp_key_1
+                    else:
+                        raise RuntimeError(
+                            "Target ESP32-S2 has a BLANK BLOCK_KEY2 (never booted pico-fido2 yet).\n"
+                            "Choose one of:\n"
+                            "  (A) Recommended for 100% clone: re-run with --clone-otp-key (-CloneOtpKey) to burn the backed-up OTP key into BLOCK_KEY2.\n"
+                            "  (B) Flash & boot pico-fido2 once on the new ESP32-S2 so it generates its own BLOCK_KEY2, then re-run restore."
+                        )
+
+            image_to_write, stats = migrate_part0_for_target(
+                part0=orig_part0,
+                keydev=keydev,
+                target_serial=dst_serial,
+                target_otp_key_1=dst_otp_key_1,
+                bump_counter=args.bump_counter,
+            )
+            # Double-check our patched image decrypts back to the exact same keydev!
+            patched_entries = parse_part0(image_to_write)
+            check_kd = decrypt_keydev_f1(patched_entries[EF_KEY_DEV].payload, dst_serial, dst_otp_key_1)
+            if check_kd != keydev:
+                raise RuntimeError("Internal self-check failed: patched ef_keydev did not decrypt back to keydev!")
+            print(
+                f"    Self-check OK: ef_keydev re-encrypted for {target['mac']}, "
+                f"{stats['creds_updated']} resident credential silent tag(s) updated, "
+                f"counter {stats['counter_old']} -> {stats['counter_new']}."
+            )
+
+        extra_images: List[Tuple[int, Path]] = []
+        if args.firmware_dir:
+            fw_dir = Path(args.firmware_dir).resolve()
+            fw_files = [
+                (0x1000, fw_dir / "bootloader" / "bootloader.bin"),
+                (0x8000, fw_dir / "partition_table" / "partition-table.bin"),
+                (0x10000, fw_dir / "pico_fido2.bin"),
+            ]
+            for off, path in fw_files:
+                if not path.is_file():
+                    raise FileNotFoundError(f"Missing firmware file: {path}")
+                extra_images.append((off, path))
+
+        flash_desc = "firmware + restored part0" if extra_images else "restored part0 (1 MiB @ 0x200000)"
+        print(f"==> [4/4] Flashing {flash_desc} to {args.port} ...")
+        stub = upgrade_to_stub(esp, args.baud)
+        write_flash_on_stub(stub, image_to_write, extra_images=extra_images or None)
+        if not args.no_reset:
+            try:
+                stub.hard_reset()
+            except Exception:
+                pass
     finally:
         try:
-            tmp_path.unlink()
-        except OSError:
+            (stub or esp)._port.close()
+        except Exception:
             pass
 
     print("\n==> RESTORE OK! The ESP32-S2 now has the restored FIDO2 master key and credentials.")
