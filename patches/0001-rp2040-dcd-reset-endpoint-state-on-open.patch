@@ -1,0 +1,23 @@
+diff --git a/src/portable/raspberrypi/rp2040/dcd_rp2040.c b/src/portable/raspberrypi/rp2040/dcd_rp2040.c
+index af08b549d..82a3d0524 100644
+--- a/src/portable/raspberrypi/rp2040/dcd_rp2040.c
++++ b/src/portable/raspberrypi/rp2040/dcd_rp2040.c
+@@ -105,6 +105,18 @@ static void hw_endpoint_init(uint8_t ep_addr, uint16_t wMaxPacketSize, uint8_t t
+   ep->wMaxPacketSize = wMaxPacketSize;
+   ep->transfer_type = transfer_type;
+ 
++  // Discard any transfer state left over from a previous configuration.
++  // hw_endpoint_xfer_start() refuses to start a transfer while "active" is set,
++  // and that flag is only cleared when a transfer completes. After a USB bus
++  // reset (which the host performs before re-configuring) the previously armed
++  // transfer never completes, so without this reset every subsequent arm on the
++  // endpoint is silently dropped and the endpoint NAKs forever.
++  ep->active = false;
++  ep->pending = 0;
++  ep->remaining_len = 0;
++  ep->xferred_len = 0;
++  ep->user_buf = NULL;
++
+   // Every endpoint has a buffer control register in dpram
+   if (dir == TUSB_DIR_IN) {
+     ep->buffer_control = &usb_dpram->ep_buf_ctrl[num].in;

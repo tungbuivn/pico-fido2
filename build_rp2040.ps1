@@ -6,6 +6,7 @@
 #    .\build_rp2040.ps1 -Board pico  # build for a specific board
 #    .\build_rp2040.ps1 -Clean        # wipe build dir first
 #    .\build_rp2040.ps1 -Flash        # flash + reset the board over USB (BOOTSEL)
+#    .\build_rp2040.ps1 -AutoAuth     # accept every auth automatically (no button, no PIN)
 #
 #  The script also exports the ESP-IDF environment from D:\esp-idf so that
 #  `idf.py`, `esptool` and the ESP32 toolchains are available in the session.
@@ -14,7 +15,8 @@ param(
     [string]$Board = "pico",
     [switch]$Clean,
     [switch]$Flash,
-    [switch]$Release
+    [switch]$Release,
+    [switch]$AutoAuth
 )
 
 $ErrorActionPreference = "Stop"
@@ -84,6 +86,10 @@ $cmakeArgs = @(
     "-DPICO_BOARD=$Board",
     "-DENABLE_EDDSA=1"
 )
+if ($AutoAuth) {
+    $cmakeArgs += "-DAUTO_AUTH=1"
+    Write-Host "==> Auto auth: enabled (no button, no PIN)" -ForegroundColor Cyan
+}
 if ($Release) {
     $cmakeArgs += "-DCMAKE_BUILD_TYPE=MinSizeRel"
 } else {
@@ -108,12 +114,27 @@ if (Test-Path $uf2) {
 }
 
 # -------------------------------------------------------------- flash -----
+function Get-RpiRp2Volume {
+    $vol = Get-Volume -ErrorAction SilentlyContinue |
+           Where-Object { $_.FileSystemLabel -eq 'RPI-RP2' -and $_.DriveLetter } |
+           Select-Object -First 1
+    if ($vol) { return "$($vol.DriveLetter):\" }
+    return $null
+}
+
 if ($Flash) {
     Write-Host "`n==> Flashing to $Board (hold BOOTSEL while plugging in)" -ForegroundColor Cyan
-    $copied = Copy-Item $uf2 "RPI-RP2\"
-    if ($copied) {
-        Write-Host "==> Flashed. The board will auto-reboot." -ForegroundColor Green
-    } else {
-        Write-Error "Copy to RPI-RP2 failed - is the board in BOOTSEL mode?"
+    $target = Get-RpiRp2Volume
+    if (-not $target) {
+        throw "Khong tim thay o RPI-RP2 (BOOTSEL). Hay giu nut BOOTSEL roi cam lai USB."
     }
+    Write-Host "    BOOTSEL volume: $target" -ForegroundColor DarkGray
+    Copy-Item $uf2 -Destination $target -Force
+    Write-Host "==> Flashed. The board will auto-reboot into pico-fido2." -ForegroundColor Green
+    Start-Sleep -Seconds 4
+    Write-Host "`n==> Thiet bi USB sau khi flash:" -ForegroundColor Cyan
+    Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+        Where-Object { $_.InstanceId -match 'VID_1D50' } |
+        Select-Object Status, Class, FriendlyName |
+        Format-Table -AutoSize
 }
